@@ -6,17 +6,19 @@ import Foundation
 /// elements with limited torque. Those are solved together each step as impulse
 /// constraints, so clutches genuinely slip, grab and stick.
 struct Drivetrain {
-    static let mass = 1680.0                   // kg
-    static let wheelRadius = 0.325             // m
     static let turbineInertia = 0.07
-    static let wheelInertia = 3.2
-    static let dragArea = 0.70                 // Cd·A
     static let gravity = 9.81
-    static let maxFrontBrake = 11_000.0        // N at full pedal
-    static let maxRearBrake = 1_750.0          // N·m
 
-    var engine = Engine()
-    var transmission = Transmission()
+    let spec: CarSpec
+    var engine: Engine
+    var transmission: Transmission
+    private var chassis: ChassisSpec { spec.chassis }
+
+    init(spec: CarSpec = .classicV8) {
+        self.spec = spec
+        engine = Engine(spec: spec.engine)
+        transmission = Transmission(spec: spec.gearbox, inputInertia: spec.engine.inertia + Self.turbineInertia)
+    }
 
     private(set) var engineOmega = 0.0
     private(set) var turbineOmega = 0.0
@@ -24,56 +26,71 @@ struct Drivetrain {
     private(set) var speed = 0.0               // m/s
     private(set) var acceleration = 0.0
     private(set) var tractionCut = 0.0
+    var tractionControl = true
+    private(set) var frontDrive = 0.0          // 0…1, how firmly the front axle is clutched in
     private(set) var odometer = 0.0            // m
 
     var rpm: Double { engineOmega * 60 / (2 * .pi) }
     /// What the speedometer reads: gearbox output, so wheelspin shows up too.
-    var indicatedSpeed: Double { max(0, wheelOmega * Self.wheelRadius) }
-    var wheelSlip: Double { wheelOmega * Self.wheelRadius - speed }
+    var indicatedSpeed: Double {
+        max(0, (transmission.selector == .reverse ? -1 : 1) * wheelOmega * chassis.wheelRadius)
+    }
+    var wheelSlip: Double { wheelOmega * chassis.wheelRadius - speed }
 
     // Accumulated impulses, reused as the starting guess for the next step.
     private var iLock = 0.0, iOff = 0.0, iOn = 0.0, iTyre = 0.0
 
     mutating func step(dt: Double, throttle: Double, brake: Double) {
-        let inDrive = transmission.selector == .drive
+        let reversing = transmission.selector == .reverse
+        let inDrive = transmission.selector == .drive || reversing
         // MARK: engine
         let reduction = max(transmission.torqueReduction, tractionCut)
         let e = engine.step(dt: dt, omega: engineOmega, pedal: throttle, inDrive: inDrive,
-                            torqueReduction: reduction, blip: transmission.blip, roadSpeed: speed)
+                            torqueReduction: reduction, blip: transmission.blip, roadSpeed: reversing ? abs(speed) : speed)
         transmission.step(dt: dt, engineOmega: engineOmega, turbineOmega: turbineOmega, wheelOmega: wheelOmega,
                           engineTorque: e.drive - e.friction, pedal: throttle, brake: brake,
                           engineRunning: engine.isRunning, rpmLimit: engine.revLimit,
                           coolantTemp: engine.coolantTemp)
 
         // MARK: hydrodynamic converter
-        let (pump, turbine) = Self.converter(engineOmega, turbineOmega)
+        let (pump, turbine) = converter(engineOmega, turbineOmega)
 
         // MARK: free motion
-        let Je = Engine.inertia, Jt = Self.turbineInertia, Jw = Self.wheelInertia, m = Self.mass
+        let Je = spec.engine.inertia, Jt = Self.turbineInertia, Jw = chassis.wheelInertia, m = chassis.mass
         var we = engineOmega + (e.drive - pump) / Je * dt
         var wt = turbineOmega + (turbine - 0.012 * turbineOmega) / Jt * dt
         var ww = wheelOmega
         let v0 = speed
-        var v = speed - 0.5 * 1.2 * Self.dragArea * speed * abs(speed) / m * dt
+        var v = speed - 0.5 * 1.2 * chassis.dragArea * speed * abs(speed) / m * dt
 
         // MARK: friction elements
-        let g1 = Transmission.overall(transmission.previousGear)
-        let g2 = Transmission.overall(transmission.gear)
-        let R = Self.wheelRadius
+        let g1 = transmission.overall(transmission.previousGear)
+        let g2 = transmission.engagedRatio
+        let R = chassis.wheelRadius
         let capLock = transmission.lockup * dt
         let capOff = transmission.offgoing * dt
         let capOn = transmission.oncoming * dt
         let capFriction = e.friction * dt
         // Rear axle load rises as the car squats; a spinning tyre grips a bit less.
-        let rearLoad = m * Self.gravity * 0.50 + m * acceleration.clamped(-9, 9) * 0.20
+        let rearLoad = m * Self.gravity * chassis.rearWeight + m * acceleration.clamped(-9, 9) * 0.20
         let slip = abs(wheelSlip)
         let mu = 1.0 - 0.18 * smoothstep(0.4, 3.0, slip)
-        let capTyre = max(0, rearLoad) * mu * dt
+        if chassis.allWheelDrive {
+            // Rear-driven until the rear tyres slip or the driver asks for a lot; then a
+            // clutch brings in the front axle within about 0.15 s.
+            let wanted = max(smoothstep(0.15, 0.8, slip), smoothstep(0.35, 0.8, throttle) * (1 - smoothstep(20, 45, speed)))
+                * (1 - smoothstep(0.05, 0.3, brake))
+            frontDrive += (wanted - frontDrive) * min(1, dt / (wanted > frontDrive ? 0.06 : 0.4))
+        }
+        let frontLoad = m * Self.gravity - rearLoad
+        let capTyre = max(0, rearLoad + frontLoad * 0.9 * frontDrive) * mu * dt
         let abs1 = brake * brake * 0.35 + brake * 0.65
         // At rest the pads bite harder (static friction), enough to hold against the converter.
         let hold = 1 + 1.3 * (1 - smoothstep(0.3, 1.5, speed))
-        let capRear = abs1 * Self.maxRearBrake * hold * dt + 6 * dt
-        let capBody = (min(abs1 * Self.maxFrontBrake, m * Self.gravity * 0.68) + 0.012 * m * Self.gravity) * dt
+        let losses = chassis.drivelineLoss * abs(iOn * g2)
+        let pawl = transmission.selector == .park ? 9000.0 : 0          // N·m, locks the output shaft
+        let capRear = abs1 * chassis.maxRearBrake * hold * dt + 6 * dt + losses + pawl * dt
+        let capBody = (min(abs1 * chassis.maxFrontBrake, m * Self.gravity * 0.68) + 0.012 * m * Self.gravity) * dt
 
         let kLock = 1 / (1 / Je + 1 / Jt)
         let kOff = 1 / (1 / Jt + g1 * g1 / Jw)
@@ -136,13 +153,13 @@ struct Drivetrain {
 
         // Traction control: allows a chirp, then trims torque.
         let excess = wheelSlip - max(1.0, 0.10 * speed)
-        if excess > 0 { tractionCut = min(0.9, tractionCut + min(excess, 2.5) * 3 * dt) }
+        if excess > 0 && tractionControl { tractionCut = min(0.9, tractionCut + min(excess, 2.5) * 3 * dt) }
         else { tractionCut = max(0, tractionCut - 1.2 * dt) }
     }
 
     /// Torque on the pump (loads the engine) and on the turbine (drives the gearbox).
-    static func converter(_ we: Double, _ wt: Double) -> (pump: Double, turbine: Double) {
-        let capacity = 0.0074                  // N·m·s², roughly a 2200 rpm stall
+    func converter(_ we: Double, _ wt: Double) -> (pump: Double, turbine: Double) {
+        let capacity = spec.gearbox.converterCapacity
         if we >= wt {
             guard we > 1 else { return (0, 0) }
             let sr = max(0, wt / we)

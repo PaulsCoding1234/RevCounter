@@ -1,12 +1,14 @@
 import AVFoundation
 
-/// Plays the V8 synth through the device's audio output.
+/// Plays the engine synth through the device's audio output.
 @MainActor
 final class SoundEngine {
     let parameters = SoundParameters()
     private let engine = AVAudioEngine()
     private var source: AVAudioSourceNode?
     private var wanted = false
+    private var voice = EngineVoice.classicV8
+    private var latency = 0.0
 
     init() {
         let centre = NotificationCenter.default
@@ -21,6 +23,16 @@ final class SoundEngine {
         }
     }
 
+    /// Swaps in another engine; it stays silent until that engine turns.
+    func use(_ v: EngineVoice) {
+        voice = v
+        guard let source else { return }
+        engine.stop()
+        engine.detach(source)
+        self.source = nil
+        if wanted { start() }
+    }
+
     func start() {
         wanted = true
         guard !engine.isRunning else { return }
@@ -32,9 +44,18 @@ final class SoundEngine {
             connect(sampleRate: session.sampleRate > 0 ? session.sampleRate : 48_000)
             engine.prepare()
             try engine.start()
+            latency = session.outputLatency        // noticeable over Bluetooth
         } catch {
             print("Sound unavailable: \(error)")
         }
+    }
+
+    /// Seconds since the chime stroke now being heard, or nil when no sound is playing.
+    var chimeTime: Double? {
+        guard engine.isRunning else { return nil }
+        let period = Double(Chime.period)
+        let t = Double(SoundParameters.get(parameters.chimeTime)) - latency
+        return t - (t / period).rounded(.down) * period
     }
 
     func pause() {
@@ -49,20 +70,24 @@ final class SoundEngine {
             engine.detach(source)
         }
         let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
-        let node = Self.makeSource(format: format, synth: V8Synth(sampleRate: sampleRate, parameters: parameters))
+        let node = Self.makeSource(format: format, synth: EngineSynth(sampleRate: sampleRate, parameters: parameters, voice: voice),
+                                   chime: Chime(sampleRate: sampleRate, parameters: parameters),
+                                   sounds: ClusterSounds(sampleRate: sampleRate, parameters: parameters))
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
         source = node
     }
 
     /// Built outside the main actor, because the render block runs on the audio thread.
-    nonisolated private static func makeSource(format: AVAudioFormat, synth: V8Synth) -> AVAudioSourceNode {
+    nonisolated private static func makeSource(format: AVAudioFormat, synth: EngineSynth, chime: Chime, sounds: ClusterSounds) -> AVAudioSourceNode {
         AVAudioSourceNode(format: format) { _, _, frames, buffers in
             let list = UnsafeMutableAudioBufferListPointer(buffers)
             guard list.count == 2,
                   let l = list[0].mData?.assumingMemoryBound(to: Float.self),
                   let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
             synth.render(frames: Int(frames), left: l, right: r)
+            chime.render(frames: Int(frames), left: l, right: r)
+            sounds.render(frames: Int(frames), left: l, right: r)
             return noErr
         }
     }

@@ -56,7 +56,10 @@ extension Color {
 
 /// Outlines of a string in a DIN face, for fitting printed lettering to exact boxes.
 func dinPath(_ text: String, font name: String = "DINCondensed-Bold") -> Path {
-    let font = CTFontCreateWithName(name as CFString, 200, nil)
+    dinPath(text, font: CTFontCreateWithName(name as CFString, 200, nil))
+}
+
+func dinPath(_ text: String, font: CTFont) -> Path {
     let line = CTLineCreateWithAttributedString(NSAttributedString(
         string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]))
     let path = CGMutablePath()
