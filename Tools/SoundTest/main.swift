@@ -1,10 +1,16 @@
-// Renders a scripted drive to a WAV and a spectrogram: Tools/render-sound.sh out.wav out.png
+// Renders a scripted drive to a WAV and a spectrogram: Tools/render-sound.sh out.wav out.png [ghibliSQ4 [chime] [comfort|sport|ice] [cues]]
 import AppKit
 
 let sr = 48_000.0
-var car = Drivetrain()
+let model = CommandLine.arguments.count > 3 ? CarSpec.Model(rawValue: CommandLine.arguments[3])! : .classicV8
+let exhaust: UInt32 = CommandLine.arguments.contains("comfort") ? 1 : CommandLine.arguments.contains("sport") ? 2 : CommandLine.arguments.contains("ice") ? 3 : 0
+let chimes = CommandLine.arguments.contains("chime")
+var car = Drivetrain(spec: .spec(model))
 let params = SoundParameters()
-let synth = V8Synth(sampleRate: sr, parameters: params)
+params.exhaust.store(exhaust, ordering: .relaxed)
+let sounds = ClusterSounds(sampleRate: sr, parameters: params)
+let chime = Chime(sampleRate: sr, parameters: params)
+let synth = EngineSynth(sampleRate: sr, parameters: params, voice: .voice(model))
 var out = [Float]()
 var marks: [(String, Int)] = []
 var L = [Float](repeating: 0, count: 256), R = L
@@ -16,8 +22,9 @@ func run(_ name: String, _ seconds: Double, thr: (Double) -> Double = { _ in 0 }
         let t = Double(b) * 256 / sr
         for _ in 0..<11 { car.step(dt: 256 / sr / 11, throttle: thr(t), brake: brk) }
         params.update(from: car)
+        params.chiming.store(chimes && record && car.engine.isRunning && out.count < Int(10 * sr), ordering: .relaxed)
         if record {
-            let s = Date(); synth.render(frames: 256, left: &L, right: &R); cpu += Date().timeIntervalSince(s)
+            let s = Date(); synth.render(frames: 256, left: &L, right: &R); chime.render(frames: 256, left: &L, right: &R); sounds.render(frames: 256, left: &L, right: &R); cpu += Date().timeIntervalSince(s)
             for i in 0..<256 { out.append((L[i] + R[i]) / 2) }
         }
     }
@@ -31,6 +38,12 @@ run("steady 4400", 3, thr: { _ in 0.25 })
 run("limiter", 2, thr: { _ in 1 }); run("overrun", 4)
 car.transmission.select(.drive); run("creep", 3, brk: 0.5); run("launch", 14, thr: { _ in 1 }); run("lift", 4); 
 car.engine.stop(); run("stop", 2)
+if CommandLine.arguments.contains("cues") {     // signal relay, buttons, warnings, horn on their own
+    run("settle", 4, record: false); marks.append(("relay", out.count))
+    for _ in 0..<5 { params.tick.add(1, ordering: .relaxed); run("", 0.34); marks.removeLast(); params.tock.add(1, ordering: .relaxed); run("", 0.34); marks.removeLast() }
+    params.click.add(1, ordering: .relaxed); run("button", 0.5); params.info.add(1, ordering: .relaxed); run("info", 1.8)
+    params.warn.add(1, ordering: .relaxed); run("warning", 2.6); params.horn.store(true, ordering: .relaxed); run("horn", 0.7); params.horn.store(false, ordering: .relaxed); run("end", 0.4)
+}
 print(String(format: "rendered %.1f s, synth CPU %.2f%% of real time", Double(out.count) / sr, cpu / (Double(out.count) / sr) * 100))
 
 func spectrum(_ s: ArraySlice<Float>, _ n: Int) -> [Float] {   // small radix-2 FFT, Hann window

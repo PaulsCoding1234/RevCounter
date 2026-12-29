@@ -5,11 +5,12 @@ import SwiftUI
 /// Coolant gauge in the same style as the main instrument.
 struct TempGauge: View {
     let car: CarModel
+    @Environment(\.theme) private var theme
 
     var body: some View {
         let t = car.needleTemp
         ZStack {
-            Face().equatable()
+            Face(model: car.model).equatable()
             Canvas { ctx, size in
                 ctx.scaleBy(x: size.width / 200, y: size.height / 200)
                 ctx.translateBy(x: 100, y: 108)
@@ -21,7 +22,7 @@ struct TempGauge: View {
                 shadow.fill(p, with: .color(.black.opacity(0.6)))
                 var n = ctx
                 n.rotate(by: .degrees(-Self.angle(t)))
-                n.fill(p, with: .linearGradient(Gradient(colors: [.needleDeep, .needleBright, .needleBright]),
+                n.fill(p, with: .linearGradient(Gradient(colors: theme.needle),
                                                 startPoint: CGPoint(x: 0, y: -4), endPoint: CGPoint(x: 0, y: 4)))
                 ctx.fill(circle(.zero, 17), with: .linearGradient(Gradient(colors: [Color(52, 47, 45), Color(22, 20, 20)]),
                          startPoint: CGPoint(x: -10, y: -14), endPoint: CGPoint(x: 10, y: 14)))
@@ -38,15 +39,15 @@ struct TempGauge: View {
     }
 
     private struct Face: View, Equatable {
+        let model: CarSpec.Model
         var body: some View {
+            let theme = Theme.theme(model)
             Canvas { ctx, size in
                 ctx.scaleBy(x: size.width / 200, y: size.height / 200)
                 let c = CGPoint(x: 100, y: 100), pivot = CGPoint(x: 100, y: 108)
                 ctx.fill(circle(c, 99), with: .color(Color(8, 6, 5)))
-                ctx.stroke(circle(c, 96), with: .conicGradient(Gradient(colors: [
-                    Color(226, 224, 216), Color(252, 251, 242), Color(214, 192, 164), Color(248, 220, 188), Color(226, 224, 216)
-                ]), center: c, angle: .zero), lineWidth: 3.6)
-                ctx.fill(circle(c, 93), with: .linearGradient(Gradient(colors: [Color(56, 44, 38), Color(28, 25, 25)]),
+                ctx.stroke(circle(c, 96), with: .conicGradient(Gradient(colors: theme.gaugeRim), center: c, angle: .zero), lineWidth: 3.6)
+                ctx.fill(circle(c, 93), with: .linearGradient(Gradient(colors: theme.gaugeFace),
                                                              startPoint: CGPoint(x: 30, y: 30), endPoint: CGPoint(x: 160, y: 180)))
                 ctx.drawLayer { l in
                     l.clip(to: circle(c, 93))
@@ -64,12 +65,12 @@ struct TempGauge: View {
                 for t in stride(from: 40.0, through: 120, by: 20) {
                     let major = Int(t) % 40 == 0
                     var l = Path(); l.move(to: at(t, major ? 68 : 73)); l.addLine(to: at(t, 82))
-                    ctx.stroke(l, with: .color(.print), lineWidth: major ? 5 : 3)
+                    ctx.stroke(l, with: .color(theme.print), lineWidth: major ? 5 : 3)
                 }
-                ctx.fill(slimPath("40", fitting: Dial.box(38, 100, 58, 118), by: 0.4), with: .color(.print))
-                ctx.fill(slimPath("80", fitting: Dial.box(90, 44, 110, 62), by: 0.4), with: .color(.print))
-                ctx.fill(slimPath("120", fitting: Dial.box(133, 100, 161, 118), by: 0.4), with: .color(.print))
-                ctx.fill(dinPath("°C", fitting: Dial.box(92, 142, 109, 155), font: "DINAlternate-Bold"), with: .color(.print))
+                ctx.fill(slimPath("40", fitting: Dial.box(38, 100, 58, 118), by: 0.4), with: .color(theme.print))
+                ctx.fill(slimPath("80", fitting: Dial.box(90, 44, 110, 62), by: 0.4), with: .color(theme.print))
+                ctx.fill(slimPath("120", fitting: Dial.box(133, 100, 161, 118), by: 0.4), with: .color(theme.print))
+                ctx.fill(dinPath("°C", fitting: Dial.box(92, 142, 109, 155), font: "DINAlternate-Bold"), with: .color(theme.print))
             }
         }
     }
@@ -82,12 +83,13 @@ struct StartStopButton: View {
 
     var body: some View {
         Button(action: car.pressStartStop) { EmptyView() }
-            .buttonStyle(Style(state: car.engineState))
+            .buttonStyle(Style(state: car.engineState, tint: car.model == .classicV8 ? 1 : 0.12))
             .accessibilityLabel(car.engineState == .off ? "Start engine" : "Stop engine")
     }
 
     private struct Style: ButtonStyle {
         let state: Engine.State
+        let tint: Double                       // warmth of the metal and plastic
         func makeBody(configuration: Configuration) -> some View {
             let lamp = state == .running ? Color(255, 92, 50) : state == .cranking ? Color.needleBright : Color(96, 84, 74)
             GeometryReader { g in
@@ -95,12 +97,14 @@ struct StartStopButton: View {
                 ZStack {
                     Circle().fill(AngularGradient(colors: [Color(150, 145, 134), Color(228, 222, 206), Color(120, 114, 104),
                                                            Color(214, 206, 190), Color(134, 128, 118), Color(150, 145, 134)], center: .center))
+                        .saturation(tint)
                         .shadow(color: .black.opacity(0.7), radius: 6, y: 4)
                     Circle().inset(by: d * 0.045).fill(.black)
                     Circle().inset(by: d * 0.065)
                         .fill(LinearGradient(colors: configuration.isPressed ? [Color(22, 19, 18), Color(40, 35, 32)]
                                                                              : [Color(58, 50, 46), Color(24, 21, 20)],
                                              startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .saturation(tint)
                     VStack(spacing: d * 0.035) {
                         Capsule().fill(lamp).frame(width: d * 0.24, height: d * 0.045)
                             .shadow(color: state == .off ? .clear : lamp, radius: 5)
@@ -120,6 +124,7 @@ struct StartStopButton: View {
 
 struct GearSelector: View {
     let car: CarModel
+    @Environment(\.theme) private var theme
 
     var body: some View {
         GeometryReader { g in
@@ -139,6 +144,7 @@ struct GearSelector: View {
                                                        Color(222, 214, 196), Color(140, 134, 122)], center: .center))
                         .overlay(Circle().strokeBorder(.black.opacity(0.35), lineWidth: 1))
                         .frame(width: w * 0.46)
+                        .saturation(theme.metalPedals ? 0.12 : 1)
                         .shadow(color: .black.opacity(0.8), radius: 4, x: 2, y: 4)
                         .offset(y: car.inDrive ? h * 0.27 : -h * 0.27)
                         .animation(.spring(duration: 0.22, bounce: 0.18), value: car.inDrive)
@@ -157,8 +163,8 @@ struct GearSelector: View {
         Button(action: action) {
             Text(s)
                 .font(.custom("DINAlternate-Bold", size: size))
-                .foregroundStyle(active ? Color.needleBright : Color.print.opacity(0.45))
-                .shadow(color: active ? Color.needleBright.opacity(0.5) : .clear, radius: 5)
+                .foregroundStyle(active ? theme.accent : theme.print.opacity(0.45))
+                .shadow(color: active ? theme.accent.opacity(0.5) : .clear, radius: 5)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
@@ -175,22 +181,23 @@ struct PedalView: View {
     enum Kind { case brake, throttle }
     let kind: Kind
     let car: CarModel
+    @Environment(\.theme) private var theme
 
     var body: some View {
         let value = kind == .throttle ? car.throttle : car.brake
-        let tint = kind == .throttle ? Color.needleBright : Color(226, 78, 48)
+        let tint = kind == .throttle ? (theme.metalPedals ? Color(120, 172, 255) : .needleBright) : Color(226, 78, 48)
         HStack(spacing: 9) {
             if kind == .throttle { travel(value, tint) }
             ZStack {
                 RoundedRectangle(cornerRadius: 16).fill(.black.opacity(0.55)).blur(radius: 8).offset(y: 6)
-                PedalPlate(ribs: kind == .throttle ? 11 : 8).equatable()
+                PedalPlate(ribs: kind == .throttle ? 11 : 8, metal: theme.metalPedals).equatable()
                     .overlay(RoundedRectangle(cornerRadius: 16).fill(.black.opacity(0.38 * value)))
                     .rotation3DEffect(.degrees(26 * value), axis: (x: 1, y: 0, z: 0), anchor: .bottom, perspective: 0.6)
             }
             .overlay(alignment: .bottom) {
                 Text(kind == .throttle ? "THROTTLE" : "BRAKE")
                     .font(.custom("DINAlternate-Bold", size: 12))
-                    .foregroundStyle(Color.print.opacity(0.75))
+                    .foregroundStyle(theme.metalPedals ? Color.black.opacity(0.65) : Color.print.opacity(0.75))
                     .padding(.bottom, 9)
                     .accessibilityHidden(true)
             }
@@ -218,21 +225,24 @@ struct PedalView: View {
 
 private struct PedalPlate: View, Equatable {
     let ribs: Int
+    let metal: Bool
     var body: some View {
         Canvas { ctx, size in
             let plate = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 16)
-            ctx.fill(plate, with: .linearGradient(Gradient(colors: [Color(58, 52, 48), Color(34, 30, 28), Color(26, 23, 22)]),
+            ctx.fill(plate, with: .linearGradient(Gradient(colors: metal
+                ? [Color(176, 184, 188), Color(120, 128, 132), Color(148, 156, 160), Color(92, 99, 103)]
+                : [Color(58, 52, 48), Color(34, 30, 28), Color(26, 23, 22)]),
                                                   startPoint: .zero, endPoint: CGPoint(x: size.width * 0.3, y: size.height)))
             ctx.stroke(Path(roundedRect: CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1), cornerRadius: 15),
-                       with: .linearGradient(Gradient(colors: [Color(176, 164, 146), Color(70, 62, 56)]),
+                       with: .linearGradient(Gradient(colors: metal ? [Color(236, 242, 244), Color(96, 104, 108)] : [Color(176, 164, 146), Color(70, 62, 56)]),
                                              startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)), lineWidth: 2)
             // Moulded rubber ribs
             let top: CGFloat = 16, usable = size.height - top - 32, pitch = usable / CGFloat(ribs)
             for i in 0..<ribs {
                 let r = CGRect(x: 15, y: top + CGFloat(i) * pitch, width: size.width - 30, height: pitch * 0.52)
-                ctx.fill(Path(roundedRect: r.offsetBy(dx: 0, dy: 2.5), cornerRadius: r.height / 2), with: .color(.black.opacity(0.65)))
+                ctx.fill(Path(roundedRect: r.offsetBy(dx: 0, dy: 2.5), cornerRadius: r.height / 2), with: .color(metal ? .white.opacity(0.35) : .black.opacity(0.65)))
                 ctx.fill(Path(roundedRect: r, cornerRadius: r.height / 2), with: .linearGradient(
-                    Gradient(colors: [Color(78, 70, 65), Color(36, 32, 30)]),
+                    Gradient(colors: metal ? [Color(22, 24, 26), Color(48, 52, 55)] : [Color(78, 70, 65), Color(36, 32, 30)]),
                     startPoint: CGPoint(x: 0, y: r.minY), endPoint: CGPoint(x: 0, y: r.maxY)))
             }
         }

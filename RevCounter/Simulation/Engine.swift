@@ -1,35 +1,33 @@
 import Foundation
 
-/// 5.0 litre cross-plane V8, modelled as a mean-value engine: air flows past the
-/// throttle plate into the intake manifold, the cylinders pump it out again, and
-/// torque follows from the trapped air. The non-linear rev behaviour (quick snap up,
+/// A petrol engine as a mean-value model: air flows past the throttle plate into the
+/// intake manifold, the cylinders pump it out again, and torque follows from the
+/// trapped air. Turbochargers, where fitted, raise the pressure ahead of the throttle. The non-linear rev behaviour (quick snap up,
 /// curved fall back to idle, engine braking) comes out of that rather than a script.
 struct Engine {
     enum State { case off, cranking, running }
 
-    // MARK: Geometry and constants
-    static let displacement = 0.005            // m³
-    static let inertia = 0.38                  // kg·m², crank + flexplate + converter pump
+    // MARK: Constants
     static let ambientPressure = 101_325.0     // Pa
     static let gasConstant = 287.0
     static let intakeTemp = 305.0              // K
-    static let manifoldVolume = 0.0055         // m³
-    static let throttleAreaMax = 0.0034        // m²
     static let fuelEnergy = 43.0e6             // J/kg
-    static let airFuelRatio = 14.2
     static let ambientTemp = 18.0              // °C
     /// Warm-up runs faster than a real car (which needs 15+ minutes at idle).
     static let thermalTimeScale = 5.0
 
-    static let redline = 6000.0
     static let coldLimit = 3000.0
     static let warmTemp = 80.0
+
+    let spec: EngineSpec
 
     // MARK: State
     private(set) var state: State = .off
     private(set) var manifoldPressure = Engine.ambientPressure
     private(set) var coolantTemp = Engine.ambientTemp
     private(set) var oilTemp = Engine.ambientTemp
+    private(set) var turboSpeed = 0.0          // 0…1 of full turbocharger speed
+    private(set) var chargePressure = Engine.ambientPressure   // ahead of the throttle
     private(set) var idleIntegral = 0.0
     private(set) var dashpot = 0.0
     private(set) var throttlePlate = 0.0
@@ -43,15 +41,20 @@ struct Engine {
     private var roughness = 0.0
     private var settle = 0.0                    // 1 right after revs fall back, eases to 0
     private var fanOn = false
+    private var airFlow = 0.0
     private var rng = SplitMix(seed: 0x5EED)
 
+    init(spec: EngineSpec) { self.spec = spec }
+
     var isRunning: Bool { state == .running }
+    /// kg/s
+    var fuelRate: Double { isRunning && !fuelCut ? airFlow / spec.airFuelRatio * (1 - sparkCut) : 0 }
 
     /// 0 = stone cold, 1 = fully up to temperature.
     var warmth: Double { ((coolantTemp - 20) / (Self.warmTemp - 20)).clamped(0, 1) }
 
-    /// Soft limiter while cold: 3000 rpm climbing to the real 6000 rpm redline.
-    var revLimit: Double { Self.coldLimit + (Self.redline - Self.coldLimit) * warmth }
+    /// Soft limiter while cold: 3000 rpm climbing to the engine's real redline.
+    var revLimit: Double { Self.coldLimit + (spec.redline - Self.coldLimit) * warmth }
 
     mutating func start() {
         guard state == .off else { return }
@@ -70,7 +73,7 @@ struct Engine {
 
     /// Target idle speed: fast idle when cold, plus a flare right after start.
     func idleTarget(inDrive: Bool) -> Double {
-        let cold = Self.interpolate(coolantTemp, [(-10, 1400), (18, 1250), (35, 1080), (50, 900), (65, 740), (80, 650)])
+        let cold = Self.interpolate(coolantTemp, spec.idleByTemperature)
         let afterStart = (120 + 230 * (1 - warmth)) * exp(-timeRunning / 9)
         return cold + afterStart - (inDrive ? 40 + 200 * (1 - warmth) : 0)
     }
@@ -115,15 +118,17 @@ struct Engine {
         if pedalClosed { idleArea += (error * 6.0e-8).clamped(-1.5e-5, 5e-5) }
         // Dashpot: the plate is eased shut, so revs hang briefly before falling.
         dashpot = max(dashpot * exp(-dt / 0.38), min(throttlePlate * 2.4e-4, 6e-5))
-        let area = Self.throttleAreaMax * pow(throttlePlate, 2.6) + max(4e-6, idleArea + dashpot)
+        let area = spec.throttleAreaMax * pow(throttlePlate, spec.throttleExponent) + max(4e-6, idleArea + dashpot) * spec.idleScale
 
         // MARK: manifold filling
-        let pr = manifoldPressure / Self.ambientPressure
-        let inflow = min(area, Self.throttleAreaMax * 1.02) * 342.5 * Self.flowFunction(pr)
-        let ve = Self.volumetricEfficiency(rpm)
-        let outflow = ve * manifoldPressure / (Self.gasConstant * Self.intakeTemp) * Self.displacement * revsPerSecond / 2
-        manifoldPressure += Self.gasConstant * Self.intakeTemp / Self.manifoldVolume * (inflow - outflow) * dt
-        manifoldPressure = manifoldPressure.clamped(12_000, Self.ambientPressure)
+        updateTurbo(dt: dt, rpm: rpm)
+        let pr = manifoldPressure / chargePressure
+        let inflow = min(area, spec.throttleAreaMax * 1.02) * 342.5 * (chargePressure / Self.ambientPressure) * Self.flowFunction(pr)
+        let ve = Self.interpolate(rpm, spec.volumetricEfficiency)
+        let outflow = ve * manifoldPressure / (Self.gasConstant * Self.intakeTemp) * spec.displacement * revsPerSecond / 2
+        manifoldPressure += Self.gasConstant * Self.intakeTemp / spec.manifoldVolume * (inflow - outflow) * dt
+        manifoldPressure = manifoldPressure.clamped(12_000, chargePressure)
+        airFlow = outflow
 
         // MARK: limiters
         updateLimiter(rpm: rpm)
@@ -141,9 +146,9 @@ struct Engine {
         let wander = 0.030 + 0.035 * (1 - warmth)
         roughness += -roughness * dt / 0.12 + wander * sqrt(2 * dt / 0.12) * rng.gaussian()
         if burning {
-            let airPerCycle = ve * manifoldPressure / (Self.gasConstant * Self.intakeTemp) * Self.displacement
+            let airPerCycle = ve * manifoldPressure / (Self.gasConstant * Self.intakeTemp) * spec.displacement
             let partLoad = 0.60 + 0.40 * smoothstep(0.18, 0.62, load)
-            let work = airPerCycle / Self.airFuelRatio * Self.fuelEnergy * 0.365 * partLoad
+            let work = airPerCycle / spec.airFuelRatio * Self.fuelEnergy * spec.efficiency * partLoad
             let idleSpark = pedalClosed ? (1 + error * 0.0011).clamped(0.80, 1.16) : 1
             let roughTerm = 1 + roughness * (1.4 - load).clamped(0.4, 1.2)
             indicatedTorque = work / (4 * .pi) * idleSpark * roughTerm * (1 - sparkCut) * (1 - torqueReduction)
@@ -152,10 +157,10 @@ struct Engine {
         }
 
         // MARK: losses
-        let toTorque = Self.displacement / (4 * .pi)
+        let toTorque = spec.displacement / (4 * .pi)
         let k = rpm / 1000
         let coldOil = 1 + 1.15 * pow(((80 - oilTemp) / 62).clamped(0, 1.3), 1.4)
-        let fmep = (0.62 + 0.07 * k + 0.021 * k * k) * 1e5 * coldOil
+        let fmep = (0.62 + 0.07 * k + 0.021 * k * k) * 1e5 * coldOil * spec.frictionScale
         frictionTorque = fmep * toTorque + 5
         let pumping = max(0, 1.04 * Self.ambientPressure - manifoldPressure) * toTorque * smoothstep(0, 350, rpm)
 
@@ -171,6 +176,23 @@ struct Engine {
 
     // MARK: - Helpers
 
+    /// Exhaust flow spins the turbochargers up against their own inertia (that is the lag);
+    /// the wastegates then hold just enough boost for the engine's rated torque.
+    private mutating func updateTurbo(dt: Double, rpm: Double) {
+        guard let turbo = spec.turbo else { return }
+        let burning = state == .running && !fuelCut
+        let goal = burning ? min(1, pow(airFlow / turbo.fullBoostFlow, 1.6)) : 0
+        let lag = goal > turboSpeed ? 0.10 + 0.026 / (airFlow + 0.02) : 0.75
+        turboSpeed += (goal - turboSpeed) * min(1, dt / lag)
+
+        let airPerCycle = Self.interpolate(rpm, spec.volumetricEfficiency) * Self.ambientPressure
+            / (Self.gasConstant * Self.intakeTemp) * spec.displacement
+        let torquePerAtmosphere = airPerCycle / spec.airFuelRatio * Self.fuelEnergy * spec.efficiency / (4 * .pi)
+        let needed = (Self.interpolate(rpm, turbo.torqueLimit) + frictionTorque) / torquePerAtmosphere
+        let ratio = 1 + min(turboSpeed * (turbo.maxPressureRatio - 1), max(0.05, needed - 1))
+        chargePressure += (ratio * Self.ambientPressure - chargePressure) * min(1, dt / 0.05)
+    }
+
     private mutating func updateLimiter(rpm: Double) {
         guard state == .running else { sparkCut = 0; hardLimiterActive = false; return }
         let limit = revLimit
@@ -178,20 +200,20 @@ struct Engine {
         let coldness = 1 - smoothstep(0.90, 1.0, warmth)
         let soft = smoothstep(limit - 140, limit + 90, rpm) * coldness
         // Hard: classic bouncing cut at the redline.
-        if rpm > Self.redline + 30 { hardLimiterActive = true }
-        if rpm < Self.redline - 170 { hardLimiterActive = false }
+        if rpm > spec.redline + 30 { hardLimiterActive = true }
+        if rpm < spec.redline - 170 { hardLimiterActive = false }
         sparkCut = hardLimiterActive ? 1 : soft
     }
 
     private mutating func updateTemperatures(dt: Double, outflow: Double, burning: Bool, omega: Double, roadSpeed: Double) {
-        let fuelPower = burning ? outflow / Self.airFuelRatio * Self.fuelEnergy * (1 - sparkCut) : 0
+        let fuelPower = burning ? outflow / spec.airFuelRatio * Self.fuelEnergy * (1 - sparkCut) : 0
         let heat = 0.30 * fuelPower + 0.6 * frictionTorque * max(0, omega)
         let thermostat = smoothstep(82, 96, coolantTemp)
         if coolantTemp > 97 { fanOn = true } else if coolantTemp < 91 { fanOn = false }
-        let radiator = 110 + 2600 * min(1, abs(roadSpeed) / 32) + (fanOn && state == .running ? 1300 : 0)
+        let radiator = 110 + spec.cooling * ( 2600 * min(1, abs(roadSpeed) / 32) + (fanOn && state == .running ? 1300 : 0))
         let loss = (22 + 0.8 * abs(roadSpeed) + thermostat * radiator) * (coolantTemp - Self.ambientTemp)
         let step = dt * Self.thermalTimeScale
-        coolantTemp += (heat - loss) / 135_000 * step
+        coolantTemp += (heat - loss) / spec.heatCapacity * step
         let load = manifoldPressure / Self.ambientPressure
         let oilGoal = state == .running ? coolantTemp + 14 * load * min(1, omega / 400) : coolantTemp
         oilTemp += (oilGoal - oilTemp) / 160 * step
@@ -206,12 +228,7 @@ struct Engine {
         return psi(pr)
     }
 
-    static func volumetricEfficiency(_ rpm: Double) -> Double {
-        interpolate(rpm, [(0, 0.55), (600, 0.62), (1000, 0.72), (2000, 0.83), (3000, 0.89), (3800, 0.90),
-                          (4600, 0.87), (5400, 0.80), (6000, 0.73), (7000, 0.55)])
-    }
-
-    static func interpolate(_ x: Double, _ t: [(Double, Double)]) -> Double {
+    static func interpolate(_ x: Double, _ t: Curve) -> Double {
         if x <= t[0].0 { return t[0].1 }
         for i in 1..<t.count where x < t[i].0 {
             let f = (x - t[i - 1].0) / (t[i].0 - t[i - 1].0)

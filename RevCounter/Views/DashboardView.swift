@@ -10,6 +10,9 @@ struct DashboardView: View {
             let row = min(116, h * 0.145)
             VStack(spacing: 0) {
                 SpeedReadout(car: car)
+                    .overlay(alignment: .leading) {
+                        CarPicker(car: car).frame(width: max(80, (min(w, 520) - 190) / 2)).offset(x: -max(80, (min(w, 520) - 190) / 2) - 2)
+                    }
                     .frame(height: min(62, h * 0.08))
                     .padding(.top, 6)
                 Spacer(minLength: 6)
@@ -32,7 +35,8 @@ struct DashboardView: View {
             }
             .frame(width: w, height: h)
         }
-        .background { DashBackground().ignoresSafeArea() }
+        .background { DashBackground(model: car.model).equatable().ignoresSafeArea() }
+        .environment(\.theme, .theme(car.model))
         .dynamicTypeSize(.large)
     }
 }
@@ -40,15 +44,65 @@ struct DashboardView: View {
 /// Isolates needle updates so the rest of the screen is not redrawn every frame.
 private struct Gauge: View {
     let car: CarModel
-    var body: some View { RevCounterView(rpm: car.needleRPM) }
+    var body: some View {
+        switch car.model {
+        case .classicV8:
+            RevCounterView(rpm: car.needleRPM)
+        case .ghibliSQ4:
+            GhibliDialView(rpm: car.needleRPM, beltLamp: car.beltLamp, lampCheck: car.engineState == .cranking)
+                .overlay { BeltLampButton(car: car) }
+        }
+    }
+}
+
+/// Invisible, finger-sized button over the seatbelt light. Tapping it ends the reminder.
+private struct BeltLampButton: View {
+    let car: CarModel
+    var body: some View {
+        if car.beltReminder {
+            GeometryReader { g in
+                let k = g.size.width / GhibliDial.extent, lamp = GhibliDial.beltLamp
+                Button(action: car.dismissBeltReminder) { Color.clear.contentShape(Circle()) }
+                    .buttonStyle(.plain)
+                    .frame(width: 64, height: 64)
+                    .position(x: g.size.width / 2 + (lamp.x - GhibliDial.view.x) * k,
+                              y: g.size.height / 2 + (lamp.y - GhibliDial.view.y) * k)
+                    .accessibilityLabel("Silence seatbelt warning")
+            }
+        }
+    }
+}
+
+/// Chooses the car; the current one is switched off and parked.
+struct CarPicker: View {
+    let car: CarModel
+    @Environment(\.theme) private var theme
+    var body: some View {
+        Menu {
+            Picker("Car", selection: Binding(get: { car.mode }, set: { car.choose($0) })) {
+                ForEach(GameMode.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(car.mode.name).lineLimit(1).minimumScaleFactor(0.7)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+            }
+            .font(.custom("DINAlternate-Bold", size: 14))
+            .foregroundStyle(theme.print.opacity(0.85))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Car, \(car.mode.name)")
+    }
 }
 
 /// Dark grained dashboard plastic.
-private struct DashBackground: View {
+private struct DashBackground: View, Equatable {
+    let model: CarSpec.Model
     var body: some View {
         Canvas { ctx, size in
             ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
-                Gradient(colors: [Color(30, 25, 21), Color(17, 14, 12), Color(20, 20, 21)]),
+                Gradient(colors: Theme.theme(model).background),
                 startPoint: .zero, endPoint: CGPoint(x: size.width * 0.6, y: size.height)))
             var rng = SplitMix(seed: 7)
             var light = Path(), dark = Path()
@@ -65,13 +119,14 @@ private struct DashBackground: View {
 
 private struct StatusLine: View {
     let car: CarModel
+    @Environment(\.theme) private var theme
     var body: some View {
         ZStack {
             Color.clear
             if let hint = car.hint {
-                Text(hint).foregroundStyle(Color.needleBright)
+                Text(hint).foregroundStyle(theme.accent)
             } else if car.isCold && car.engineState == .running {
-                Text("Engine cold, max \(car.revLimit) rpm").foregroundStyle(Color(196, 150, 84))
+                Text("Engine cold, max \(car.revLimit) rpm").foregroundStyle(theme.caption)
             }
         }
         .font(.custom("DINAlternate-Bold", size: 14))
@@ -84,9 +139,10 @@ private struct StatusLine: View {
 
 private struct SpeedReadout: View {
     let car: CarModel
-    private let lit = Color(255, 178, 64)
+    @Environment(\.theme) private var theme
 
     var body: some View {
+        let lit = theme.digits
         // Lit whenever the car is in gear or still rolling; otherwise the display sleeps.
         let on = car.inDrive || car.speedKmh > 0
         HStack(alignment: .center, spacing: 12) {
@@ -94,9 +150,18 @@ private struct SpeedReadout: View {
                 .font(.custom("DINAlternate-Bold", size: 19))
                 .foregroundStyle(on ? lit.opacity(0.85) : lit.opacity(0.35))
                 .frame(width: 34, alignment: .leading)
-            HStack(spacing: 5) {
-                let digits = Self.digits(car.speedKmh)
-                ForEach(0..<3, id: \.self) { i in SevenSegment(digit: on ? digits[i] : nil, lit: lit) }
+            Group {
+                if car.model == .classicV8 {
+                    HStack(spacing: 5) {
+                        let digits = Self.digits(car.speedKmh)
+                        ForEach(0..<3, id: \.self) { i in SevenSegment(digit: on ? digits[i] : nil, lit: lit) }
+                    }
+                } else {                       // colour display, like the one between the Ghibli's dials
+                    Text("\(car.speedKmh)")
+                        .font(.system(size: 38, weight: .semibold).width(.expanded)).italic().monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.6)
+                        .foregroundStyle(lit.opacity(on ? 1 : 0.25))
+                }
             }
             .frame(width: 84, height: 40)
             Text("km/h")
@@ -108,7 +173,7 @@ private struct SpeedReadout: View {
         .frame(maxHeight: .infinity)
         .background {
             RoundedRectangle(cornerRadius: 9)
-                .fill(LinearGradient(colors: [Color(9, 7, 6), Color(19, 15, 12)], startPoint: .top, endPoint: .bottom))
+                .fill(LinearGradient(colors: theme.readout, startPoint: .top, endPoint: .bottom))
                 .strokeBorder(LinearGradient(colors: [.black, Color(70, 60, 52)], startPoint: .top, endPoint: .bottom), lineWidth: 1.5)
         }
         .accessibilityElement()

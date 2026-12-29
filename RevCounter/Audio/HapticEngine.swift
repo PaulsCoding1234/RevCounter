@@ -37,14 +37,14 @@ final class HapticEngine {
 
     private func restart() { active = false; start() }
 
-    func update(rpm: Double, load: Double, running: Bool, dt: Double) {
+    func update(rpm: Double, load: Double, strength: Double, running: Bool, dt: Double) {
         guard active else { return }
         clock += dt
         guard clock > 0.05 else { return }
         clock = 0
         let shake = rpm < 60 ? 0 : 0.14 + 0.16 * exp(-pow((rpm - 550) / 350, 2)) + 0.38 * max(0, load - 0.35)
         try? rumble?.sendParameters([
-            .init(parameterID: .hapticIntensityControl, value: Float(min(0.7, shake)), relativeTime: 0),
+            .init(parameterID: .hapticIntensityControl, value: Float(min(0.7, shake * strength)), relativeTime: 0),
             .init(parameterID: .hapticSharpnessControl, value: Float(min(0.6, rpm / 9000)), relativeTime: 0)
         ], atTime: CHHapticTimeImmediate)
     }
