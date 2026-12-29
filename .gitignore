@@ -1,0 +1,9 @@
+.DS_Store
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcarchive
+# Signed builds contain the signer's Apple ID and device identifiers
+*.ipa
+*.mobileprovision
