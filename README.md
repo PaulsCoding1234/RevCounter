@@ -38,3 +38,7 @@ Tools/run-sim-tests.sh                     # scripted test drives with pass/fail
 Tools/render-sound.sh out.wav out.png      # test drive as audio plus spectrogram
 Tools/render-dial.sh out.png 1024 3000     # the dial at a given size and rpm
 ```
+
+## License
+
+Free to use, change and share under the [MIT License](LICENSE).
